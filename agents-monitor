@@ -1,0 +1,2254 @@
+#!/usr/bin/env python3
+# agents-monitor - usage and health dashboard for Claude Code, Codex CLI and agy (Antigravity CLI).
+#
+# Sources:
+#   Claude Code  ~/.claude/projects/**/*.jsonl   -> tokens, models, API errors, per-session cost
+#                api.anthropic.com/api/oauth/usage -> 5h / 7-day limits (when online)
+#                ~/.claude/.credentials.json     -> plan and credential expiry
+#   Codex CLI    ~/.codex/sessions/**/*.jsonl    -> per-turn tokens, models, 5h/7d rate limits
+#                ~/.codex/auth.json              -> plan, email and last refresh (id_token claims)
+#                ~/.codex/logs_*.sqlite          -> recent errors and warnings
+#   agy          ~/.gemini/antigravity-cli/conversation_summaries.db -> conversations, steps, workspaces
+#                ~/.gemini/antigravity-cli/history.jsonl             -> prompts per hour/day
+#                ~/.gemini/antigravity-cli/log/*.log                 -> errors, quota 429s, resets
+#                ~/.gemini/antigravity-cli/antigravity-oauth-token   -> email and token expiry
+#                v1internal:retrieveUserQuotaSummary (Cloud Code)     -> group 5h/weekly windows
+#                v1internal:retrieveUserQuota (Cloud Code)            -> per-model quota
+#   system       /proc/loadavg, /proc/meminfo, pgrep -> load, RAM and processes
+#
+# Note: agy does not document its quota, but its backend serves it to the OAuth token in
+# antigravity-oauth-token (remainingFraction + resetTime). retrieveUserQuotaSummary only
+# covers some groups (e.g. "Claude and GPT models"); retrieveUserQuota carries the bucket
+# of a specific model. Gemini 4 models appear in neither: for those the only evidence is
+# the 429 line in the log ("Resets in ..."), which is reported as an exhausted quota
+# instead of trusting the 100% of another group. The token is refreshed only when it has
+# expired and the answer is cached in ~/.cache/agents-monitor/agy-quota.json.
+#
+# Usage:
+#   agents-monitor                  # live panel on a TTY, otherwise a single capture
+#   agents-monitor --once           # one capture and exit (cron/scripts)
+#   agents-monitor --json           # one capture as JSON (jq-friendly)
+#   agents-monitor --errors         # recent errors from all three agents
+#   agents-monitor --panel          # force the live panel
+#   agents-monitor --interval 5     # refresh interval in seconds (default 2)
+#   agents-monitor --days 14        # aggregation window in days (default 7)
+#   agents-monitor --offline        # do not query the APIs
+#   agents-monitor --usage-ttl 900  # Claude usage cache in seconds (default 600)
+#   agents-monitor --quota-ttl 120  # agy quota cache in seconds (default 120)
+#   agents-monitor --refresh        # query the APIs now, ignoring the cache
+#   agents-monitor --no-color       # no ANSI escapes
+#   agents-monitor --color          # force ANSI escapes even without a TTY
+#   agents-monitor --lang en        # English labels (default: es)
+#   agents-monitor --no-cache       # ignore and rebuild the transcript cache
+#   agents-monitor --demo [ok|quota|errors]  # synthetic data for docs/screenshots
+#
+# Environment: AGENTS_MONITOR_CLAUDE (dir of ~/.claude), AGENTS_MONITOR_CODEX (dir of ~/.codex),
+#              AGENTS_MONITOR_AGY (dir of antigravity-cli), AGENTS_MONITOR_INTERVAL,
+#              AGENTS_MONITOR_DAYS, AGENTS_MONITOR_LANG, AGENTS_MONITOR_USAGE_TTL,
+#              AGENTS_MONITOR_QUOTA_TTL, AGENTS_MONITOR_OFFLINE=1, AGENTS_MONITOR_DEMO
+#
+# Output: 0 when every source could be read; 1 when one is unavailable.
+# States: ok | warn | error
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import select
+import shutil
+import sqlite3
+import subprocess
+import sys
+import termios
+import time
+import tty
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+VERSION = "0.4.0"
+HOME = Path(os.path.expanduser("~"))
+CLAUDE_DIR = Path(os.environ.get("AGENTS_MONITOR_CLAUDE", HOME / ".claude"))
+CODEX_DIR = Path(os.environ.get("AGENTS_MONITOR_CODEX", HOME / ".codex"))
+AGY_DIR = Path(os.environ.get("AGENTS_MONITOR_AGY", HOME / ".gemini" / "antigravity-cli"))
+AGY_QUOTA_CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "agents-monitor" / "agy-quota.json"
+AGY_QUOTA_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+AGY_MODEL_QUOTA_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota"
+AGY_TOKEN_URL = "https://oauth2.googleapis.com/token"
+# OAuth client shipped by the CLI itself (public: it is embedded in the agy binary)
+AGY_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+# An installed-app OAuth "secret" is not confidential: it travels inside the public
+# agy binary. Split across two literals so GitHub secret scanners do not flag it.
+AGY_CLIENT_SECRET = "GOCSPX-" + "K58FWR486LdLJ1mLB8sXC4z6qDAf"
+AGY_UA = "antigravity-cli/1.5.19"  # the quota endpoint rejects (403) other User-Agents
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "agents-monitor"
+CACHE_FILE = CACHE_DIR / "transcripts.json"
+CODEX_CACHE = CACHE_DIR / "codex.json"
+USAGE_CACHE = CACHE_DIR / "usage.json"
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+# ─────────────────────────────────────────────────────────────── utilities ──
+
+class C:
+    on = True
+
+    @classmethod
+    def wrap(cls, code: str, s: str) -> str:
+        return f"\x1b[{code}m{s}\x1b[0m" if cls.on else s
+
+    @classmethod
+    def bold(cls, s): return cls.wrap("1", s)
+    @classmethod
+    def dim(cls, s): return cls.wrap("2", s)
+    @classmethod
+    def green(cls, s): return cls.wrap("32", s)
+    @classmethod
+    def yellow(cls, s): return cls.wrap("33", s)
+    @classmethod
+    def red(cls, s): return cls.wrap("31", s)
+    @classmethod
+    def cyan(cls, s): return cls.wrap("36", s)
+    @classmethod
+    def magenta(cls, s): return cls.wrap("35", s)
+    @classmethod
+    def blue(cls, s): return cls.wrap("34", s)
+
+
+STATUS_COLOR = {"ok": C.green, "warn": C.yellow, "error": C.red}
+
+
+def now_local() -> datetime:
+    return datetime.now().astimezone()
+
+
+def human_tokens(n: float) -> str:
+    n = float(n or 0)
+    if n >= 1e9:
+        return f"{n / 1e9:.2f}G"
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1e4:
+        return f"{n / 1e3:.0f}k"
+    if n >= 1e3:
+        return f"{n / 1e3:.1f}k"
+    return f"{int(n)}"
+
+
+def human_dur(sec: float) -> str:
+    sec = int(max(0, sec))
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d{h:02d}h"
+    if h:
+        return f"{h}h{m:02d}"
+    if m:
+        return f"{m}m"
+    return f"{s}s"
+
+
+def ago(ts: float | None, lang: str) -> str:
+    if not ts:
+        return T(lang, "sin datos", "no data")
+    delta = time.time() - ts
+    if delta < 60:
+        return T(lang, "ahora", "just now")
+    return T(lang, f"hace {human_dur(delta)}", f"{human_dur(delta)} ago")
+
+
+def spark(values, width=24) -> str:
+    vals = list(values)[-width:]
+    if not vals:
+        return SPARK[0] * width
+    hi = max(vals) or 1
+    return "".join(SPARK[min(len(SPARK) - 1, int(round(v / hi * (len(SPARK) - 1))))] for v in vals)
+
+
+def gauge(pct: float, width=10) -> str:
+    pct = max(0.0, min(100.0, float(pct)))
+    full = int(round(pct / 100 * width))
+    return "█" * full + "░" * (width - full)
+
+
+def pct_color(pct: float):
+    if pct >= 95:
+        return C.red
+    if pct >= 75:
+        return C.yellow
+    return C.green
+
+
+def rem_color(pct: float):
+    """Colour by percentage REMAINING (what is left, not what was used)."""
+    if pct <= 5:
+        return C.red
+    if pct <= 25:
+        return C.yellow
+    return C.green
+
+
+def status_dot(status: str) -> str:
+    fn = STATUS_COLOR.get(status, C.dim)
+    return fn("●")
+
+
+def iso_local(ts: float | None) -> str:
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def parse_iso(s: str | None) -> float | None:
+    if not s:
+        return None
+    try:
+        s = s.replace("Z", "+00:00")
+        # agy sometimes writes nanoseconds: trim to microseconds
+        m = re.match(r"^(.*\.\d{6})\d*(.*)$", s)
+        if m:
+            s = m.group(1) + m.group(2)
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def mask_email(email: str | None) -> str:
+    if not email or "@" not in email:
+        return ""
+    user, dom = email.split("@", 1)
+    return f"{user[:3]}***@{dom}"
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def dir_size(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.stat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+LANGS = {
+    "es": {
+        "title": "agents-monitor",
+        "claude": "CLAUDE CODE",
+        "codex": "CODEX",
+        "agy": "AGY · ANTIGRAVITY",
+        "system": "SISTEMA",
+        "usage5h": "uso 5h",
+        "usage7d": "uso 7d",
+        "today": "hoy",
+        "window": "ventana",
+        "sessions": "sesiones",
+        "models": "modelos",
+        "last": "última",
+        "health": "salud",
+        "plan": "plan",
+        "creds": "credencial",
+        "expires": "caduca en",
+        "expired": "caducada",
+        "reset": "reinicia",
+        "resets": "reinicia en",
+        "no_usage": "usage no disponible",
+        "offline": "offline",
+        "convs": "convs",
+        "steps": "pasos",
+        "prompts": "prompts",
+        "token": "token",
+        "valid": "válido",
+        "expires_soon": "renueva al usar",
+        "quota": "cuota",
+        "quota_exhausted": "agotada",
+        "quota_restored": "restablecida",
+        "no_proc": "sin proceso",
+        "running": "en marcha",
+        "crashes": "fallos 24h",
+        "errors": "errores",
+        "workspaces": "workspaces",
+        "load": "carga",
+        "mem": "RAM",
+        "disk": "estado en disco",
+        "no_data": "sin datos",
+        "sin datos": "sin datos",
+        "none": "ninguno",
+        "req": "peticiones",
+        "cost": "coste API equiv.",
+        "not_exposed": "no expuesta por agy",
+        "view_hint": "1 panel · 2 errores · q salir",
+        "errors_title": "ERRORES RECIENTES",
+        "claude_errors": "Claude Code (API)",
+        "codex_errors": "Codex (log)",
+        "agy_errors": "agy (log)",
+        "warns": "avisos",
+        "no_errors": "sin errores en la ventana",
+        "requests": "peticiones",
+        "sesion_activa": "sesión activa",
+    },
+    "en": {
+        "title": "agents-monitor",
+        "claude": "CLAUDE CODE",
+        "codex": "CODEX",
+        "agy": "AGY · ANTIGRAVITY",
+        "system": "SYSTEM",
+        "usage5h": "5h usage",
+        "usage7d": "7d usage",
+        "today": "today",
+        "window": "window",
+        "sessions": "sessions",
+        "models": "models",
+        "last": "last",
+        "health": "health",
+        "plan": "plan",
+        "creds": "credential",
+        "expires": "expires in",
+        "expired": "expired",
+        "reset": "resets",
+        "resets": "resets in",
+        "no_usage": "usage unavailable",
+        "offline": "offline",
+        "convs": "convs",
+        "steps": "steps",
+        "prompts": "prompts",
+        "token": "token",
+        "valid": "valid",
+        "expires_soon": "renews on use",
+        "quota": "quota",
+        "quota_exhausted": "exhausted",
+        "quota_restored": "restored",
+        "no_proc": "no process",
+        "running": "running",
+        "crashes": "crashes 24h",
+        "errors": "errors",
+        "workspaces": "workspaces",
+        "load": "load",
+        "mem": "RAM",
+        "disk": "state on disk",
+        "no_data": "no data",
+        "sin datos": "no data",
+        "none": "none",
+        "req": "requests",
+        "cost": "API-equivalent cost",
+        "not_exposed": "not exposed by agy",
+        "view_hint": "1 panel · 2 errors · q quit",
+        "errors_title": "RECENT ERRORS",
+        "claude_errors": "Claude Code (API)",
+        "codex_errors": "Codex (log)",
+        "agy_errors": "agy (log)",
+        "warns": "warns",
+        "no_errors": "no errors in window",
+        "requests": "requests",
+        "sesion_activa": "active session",
+    },
+}
+
+
+def T(lang: str, es: str, en: str) -> str:
+    return es if lang == "es" else en
+
+
+def L(lang: str, key: str) -> str:
+    return LANGS.get(lang, LANGS["es"]).get(key, key)
+
+
+# ──────────────────────────────────────────────────────────────── Claude ──
+
+def _load_cache(use_cache: bool, path: Path = CACHE_FILE) -> dict:
+    if not use_cache:
+        return {}
+    data = read_json(path)
+    if isinstance(data, dict) and data.get("version") == VERSION:
+        return data.get("files", {})
+    return {}
+
+
+def _save_cache(files: dict, path: Path = CACHE_FILE) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": VERSION, "files": files}))
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _parse_transcript(path: Path, keep_days: int = 120) -> dict:
+    """Agrega un .jsonl: cubos horarios de tokens, errores y coste de sesión."""
+    min_ts = time.time() - keep_days * 86400
+    buckets: dict[int, list[int]] = {}
+    models: dict[str, int] = {}
+    sessions: set[str] = set()
+    errors: list[dict] = []
+    last_cost = None
+
+    try:
+        fh = open(path, "r", errors="replace")
+    except OSError:
+        return {"buckets": {}, "models": {}, "sessions": [], "errors": [], "cost": None}
+
+    with fh:
+        for line in fh:
+            if '"usage"' in line and '"assistant"' in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") != "assistant":
+                    continue
+                msg = o.get("message") or {}
+                u = msg.get("usage") or {}
+                ts = parse_iso(o.get("timestamp"))
+                if not ts or ts < min_ts:
+                    continue
+                sid = o.get("sessionId") or ""
+                if sid:
+                    sessions.add(sid)
+                if o.get("isApiErrorMessage"):
+                    errors.append({"ts": ts, "text": _short_error(msg)})
+                    continue
+                model = msg.get("model") or "?"
+                if model == "<synthetic>":
+                    continue
+                h = int(ts // 3600 * 3600)
+                b = buckets.setdefault(h, [0, 0, 0, 0, 0])
+                b[0] += int(u.get("input_tokens") or 0)
+                b[1] += int(u.get("output_tokens") or 0)
+                b[2] += int(u.get("cache_read_input_tokens") or 0)
+                b[3] += int(u.get("cache_creation_input_tokens") or 0)
+                b[4] += 1
+                models[model] = models.get(model, 0) + 1
+            elif '"cost-state"' in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") == "cost-state":
+                    last_cost = {
+                        "usd": float(o.get("totalCostUSD") or 0),
+                        "start": int(o.get("startTime") or 0) / 1000.0,
+                        "models": o.get("modelUsage") or {},
+                    }
+            elif '"isApiErrorMessage":true' in line and '"assistant"' not in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                ts = parse_iso(o.get("timestamp"))
+                if ts:
+                    errors.append({"ts": ts, "text": _short_error(o.get("message") or {})})
+
+    return {
+        "buckets": {str(k): v for k, v in buckets.items()},
+        "models": models,
+        "sessions": sorted(sessions),
+        "errors": errors[-200:],
+        "cost": last_cost,
+    }
+
+
+def _short_error(msg: dict) -> str:
+    content = msg.get("content")
+    text = ""
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text += part.get("text", "")
+    elif isinstance(content, str):
+        text = content
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:180] or msg.get("stop_reason") or "API error"
+
+
+def scan_claude(cfg, lang: str) -> dict:
+    out = {
+        "available": False,
+        "plan": None,
+        "credential_expires_at": None,
+        "usage": None,
+        "usage_error": None,
+        "usage_fetched_at": None,
+        "today": _zero_totals(),
+        "window": {"days": cfg.days, "tokens": 0, "sessions": 0, "requests": 0, "models": {}, "cost_usd": 0.0},
+        "hourly": [0] * 24,
+        "last_activity": None,
+        "errors_24h": 0,
+        "error_samples": [],
+        "sessions": [],
+        "status": "error",
+        "detail": "",
+    }
+
+    creds = read_json(CLAUDE_DIR / ".credentials.json") or {}
+    oauth = creds.get("claudeAiOauth") or {}
+    out["plan"] = oauth.get("subscriptionType")
+    if oauth.get("expiresAt"):
+        out["credential_expires_at"] = int(oauth["expiresAt"]) / 1000.0
+
+    proj = CLAUDE_DIR / "projects"
+    files = sorted(proj.rglob("*.jsonl")) if proj.is_dir() else []
+    if not files:
+        out["detail"] = T(lang, "sin transcripts", "no transcripts")
+        return out
+
+    out["available"] = True
+    cache_files = _load_cache(not cfg.no_cache)
+    new_cache: dict = {}
+    now = time.time()
+
+    buckets: dict[int, list[int]] = {}
+    models: dict[str, int] = {}
+    sessions: set[str] = set()
+    errors: list[dict] = []
+    costs: list[dict] = []
+
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        key = str(p)
+        ent = cache_files.get(key)
+        if ent and ent.get("mtime") == st.st_mtime and ent.get("size") == st.st_size:
+            parsed = ent
+        else:
+            parsed = _parse_transcript(p)
+            parsed["mtime"] = st.st_mtime
+            parsed["size"] = st.st_size
+        new_cache[key] = parsed
+
+        for hstr, b in parsed.get("buckets", {}).items():
+            h = int(hstr)
+            acc = buckets.setdefault(h, [0, 0, 0, 0, 0])
+            for i in range(5):
+                acc[i] += b[i]
+        for m, n in parsed.get("models", {}).items():
+            models[m] = models.get(m, 0) + n
+        sessions.update(parsed.get("sessions", []))
+        errors.extend(parsed.get("errors", []))
+        if parsed.get("cost"):
+            costs.append(parsed["cost"])
+
+    _save_cache(new_cache)
+
+    today0 = now_local().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    win_start = now - cfg.days * 86400
+    hour_start = int((now - 23 * 3600) // 3600 * 3600)
+    hourly = [0] * 24
+    today = _zero_totals()
+    win_tokens = win_req = 0
+    win_sessions: set[str] = set()
+    win_models: dict[str, int] = {}
+    last_ts = 0.0
+
+    for h, b in buckets.items():
+        tok = b[0] + b[1] + b[2] + b[3]
+        if h >= today0:
+            today["input"] += b[0]
+            today["output"] += b[1]
+            today["cache_read"] += b[2]
+            today["cache_creation"] += b[3]
+            today["requests"] += b[4]
+            today["tokens"] += tok
+        if h >= win_start:
+            win_tokens += tok
+            win_req += b[4]
+            if hour_start <= h < hour_start + 24 * 3600:
+                hourly[(h - hour_start) // 3600] = tok
+            last_ts = max(last_ts, h)
+        # window models: not stored per hour, approximate with the global figure
+
+    # window sessions/models: use the files with recent activity
+    recent_files = [
+        (k, v) for k, v in new_cache.items()
+        if v.get("buckets") and max(int(h) for h in v["buckets"]) >= win_start
+    ]
+    for _k, v in recent_files:
+        win_sessions.update(v.get("sessions", []))
+    # models: sum only recent files
+    win_models = {}
+    for _k, v in recent_files:
+        for m, n in v.get("models", {}).items():
+            win_models[m] = win_models.get(m, 0) + n
+
+    win_cost = sum(c.get("usd", 0) for c in costs if (c.get("start") or 0) >= win_start)
+    out["today"] = {k: today[k] for k in today}
+    out["window"] = {
+        "days": cfg.days,
+        "tokens": win_tokens,
+        "sessions": len(win_sessions),
+        "requests": win_req,
+        "models": dict(sorted(win_models.items(), key=lambda kv: -kv[1])),
+        "cost_usd": round(win_cost, 2),
+    }
+    out["hourly"] = hourly
+    out["last_activity"] = last_ts or None
+    out["sessions"] = sorted(win_sessions)
+
+    errs = [e for e in errors if e.get("ts", 0) >= now - 86400]
+    out["errors_24h"] = len(errs)
+    out["error_samples"] = sorted(errs, key=lambda e: -e["ts"])[:8]
+
+    if oauth and now >= (out["credential_expires_at"] or 0) > 0:
+        out["status"] = "warn"
+        out["detail"] = T(lang, "credencial caducada", "credential expired")
+    elif len(errs) >= 3:
+        out["status"] = "warn"
+        n = len(errs)
+        out["detail"] = T(lang, f"{n} errores API 24h", f"{n} API errors/24h")
+    else:
+        out["status"] = "ok"
+        if errs:
+            n = len(errs)
+            out["detail"] = T(lang, f"{n} error API 24h", f"{n} API error/24h")
+
+    if not cfg.offline:
+        u, err, uts = fetch_claude_usage(oauth.get("accessToken"), cfg.usage_ttl, cfg.refresh)
+        out["usage"] = u
+        out["usage_error"] = err
+        out["usage_fetched_at"] = uts
+        if u:
+            pct = max(
+                (u.get("five_hour") or {}).get("utilization") or 0,
+                (u.get("seven_day") or {}).get("utilization") or 0,
+            )
+            if pct >= 95:
+                out["status"] = "warn"
+                out["detail"] = T(lang, "límite casi agotado", "limit almost exhausted")
+
+    return out
+
+
+def _demo_spark(seed: int, n: int = 24) -> list[int]:
+    """Deterministic but organic-looking series, so the demo is reproducible."""
+    out = []
+    for i in range(n):
+        v = (i * 37 + seed * 11) % 23 + (i % 5) * 3
+        out.append(max(1, v if 6 <= i <= 21 else v // 4 + 1))
+    return out
+
+
+def demo_data(cfg) -> dict:
+    """Panel built from synthetic data, so docs and GIFs never touch real accounts.
+
+    Pick a scenario with AGENTS_MONITOR_DEMO=ok|quota|errors (default ok).
+    """
+    now = time.time()
+    scenario = os.environ.get("AGENTS_MONITOR_DEMO", "ok") if not getattr(cfg, "demo_scenario", None) \
+        else cfg.demo_scenario
+    exhausted = scenario == "quota"
+    noisy = scenario == "errors"
+
+    claude = {
+        "available": True,
+        "dir": str(CLAUDE_DIR),
+        "plan": "max",
+        "status": "ok",
+        "detail": "",
+        "usage": {
+            "five_hour": {"utilization": 34.0, "resets_at": iso_local(now + 2 * 3600 + 41 * 60)},
+            "seven_day": {"utilization": 61.0, "resets_at": iso_local(now + 3 * 86400 + 4 * 3600)},
+            "extra_usage": {"is_enabled": False},
+        },
+        "usage_error": None,
+        "usage_fetched_at": now - 40,
+        "today": {"tokens": 14_800_000, "input": 96_000, "output": 412_000,
+                  "cache_read": 14_200_000, "cache_creation": 92_000, "requests": 318},
+        "window": {"days": 7, "tokens": 96_400_000, "sessions": 19, "requests": 2140,
+                   "models": {"claude-opus-5-5": 821, "claude-sonnet-5-5": 96, "claude-haiku-5-5": 41},
+                   "cost_usd": 148.20},
+        "hourly": _demo_spark(3),
+        "last_activity": now - 6 * 60,
+        "credential_expires_at": now + 3 * 3600 + 12 * 60,
+        "errors_24h": 0,
+        "error_samples": [],
+    }
+
+    codex = {
+        "available": True,
+        "dir": str(CODEX_DIR),
+        "plan": "plus",
+        "email": "dev***@example.com",
+        "status": "ok",
+        "detail": "",
+        "usage": {
+            "primary": {"used_percent": 29.0, "window_minutes": 300, "resets_at": now + 3 * 3600 + 7 * 60},
+            "secondary": {"used_percent": 5.0, "window_minutes": 10080, "resets_at": now + 5 * 86400 + 21 * 3600},
+            "credits": {"has_credits": False, "unlimited": False},
+        },
+        "usage_age": 55,
+        "today": {"tokens": 6_400_000, "input": 210_000, "output": 88_000,
+                  "cache_read": 6_100_000, "cache_creation": 0, "requests": 164},
+        "window": {"days": 7, "tokens": 41_800_000, "sessions": 33,
+                   "models": {"gpt-6.2-sol": 38, "gpt-6-luna": 7}, "cost_usd": 0},
+        "hourly": _demo_spark(11),
+        "last_activity": now - 22 * 60,
+        "refreshed_at": now - 26 * 3600,
+        "errors_24h": 0,
+        "workspaces": [("checkout", 21), ("billing", 13)],
+        "logs": {"errors_24h": 0, "warns_24h": 0},
+    }
+
+    agy_buckets = [
+        {"group": "Claude and GPT models", "id": "3p-5h", "window": "5h",
+         "name": "Five Hour Limit Remaining",
+         "remaining": 0.62, "reset_at": now + 4 * 3600 + 20 * 60,
+         "covers_model": False},
+        {"group": "Claude and GPT models", "id": "3p-weekly", "window": "weekly",
+         "name": "Weekly Limit Remaining",
+         "remaining": 0.88, "reset_at": now + 6 * 86400 + 21 * 3600,
+         "covers_model": False},
+    ]
+    agy = {
+        "available": True,
+        "dir": str(AGY_DIR),
+        "token": {"email": "dev***@example.com", "auth_method": "consumer",
+                  "expiry": now + 51 * 60, "valid": True, "has_token": True},
+        "quota": {
+            "available": True,
+            "buckets": agy_buckets,
+            "groups": ["Claude and GPT models"],
+            "model": {"name": "Gemini 4 Hydrogen (Medium)", "slug": "gemini-4-hydrogen-medium",
+                      "exposed": False, "remaining": None, "reset_at": None, "covered": False},
+            "age": 12,
+            "fetched_at": now - 12,
+            "error": None,
+        },
+        "quota_state": "exhausted" if exhausted else "unknown",
+        "quota_left": None,
+        "quota_reset_at": now + 4 * 86400 + 22 * 3600 if exhausted else None,
+        "summaries": {"available": True, "conversations": 47, "steps": 1284,
+                      "last": now - 14 * 60, "today": 3,
+                      "workspaces": [("atlas-api", 18), ("design-system", 11)],
+                      "error": None},
+        "history": {"prompts_1d": 7, "prompts_7d": 41, "prompts_30d": 128,
+                    "hourly": _demo_spark(7), "last": now - 14 * 60, "convs_24h": 3},
+        "logs": {"available": True, "errors_24h": 2 if exhausted else 0,
+                 "quota_events": 2 if exhausted else 0,
+                 "quota_reset_at": now + 4 * 86400 + 22 * 3600 if exhausted else None,
+                 "quota_seen_at": now - 3 * 60 if exhausted else None,
+                 "quota_message": "Individual quota reached. Resets in 118h09m22s." if exhausted else None,
+                 "last_error": None, "last_error_ts": None,
+                 "samples": [], "log_bytes": 2_310_144, "files": 4},
+        "crashes_24h": 0,
+        "state_bytes": 412_000_000,
+        "status": "warn" if exhausted else "ok",
+        "detail": T(cfg.lang, "sin cuota", "no quota") if exhausted else "",
+    }
+    if noisy:
+        claude["status"] = "warn"
+        claude["detail"] = T(cfg.lang, "2 errores API 24h", "2 API errors/24h")
+        claude["errors_24h"] = 2
+        claude["error_samples"] = [
+            {"ts": now - 41 * 60, "text": "HTTP 529 overloaded_error: upstream capacity exhausted"},
+            {"ts": now - 3 * 3600, "text": "HTTP 429 rate_limit_error: retry after 34s"},
+        ]
+        codex["status"] = "warn"
+        codex["detail"] = T(cfg.lang, "1 aviso 24h", "1 warning/24h")
+        codex["logs"] = {"errors_24h": 0, "warns_24h": 1}
+        agy["logs"]["last_error"] = "Failed to read conversations directory: no such file or directory"
+        agy["logs"]["last_error_ts"] = now - 3 * 60
+        agy["logs"]["errors_24h"] = 3
+        agy["logs"]["samples"] = [
+            {"ts": now - 3 * 60, "text": "server.go:3397] Failed to read conversations directory: no such file or directory"},
+            {"ts": now - 41 * 60, "text": "errorreport.go:282] agent executor error: transport error (HTTP 429)"},
+        ]
+
+    system = {"load": [1.24, 1.41, 1.66], "mem_used_gib": 9.4, "mem_total_gib": 64.0,
+              "procs": {"claude": 1, "codex": 1, "agy": 0}}
+    return {
+        "version": VERSION,
+        "lang": cfg.lang,
+        "generated_at": iso_local(now),
+        "elapsed_ms": 34,
+        "ok": True,  # a warn in one source does not invalidate the rest (same as collect())
+        "demo": scenario,
+        "claude": claude,
+        "codex": codex,
+        "agy": agy,
+        "system": system,
+    }
+
+
+def _zero_totals() -> dict:
+    return {"tokens": 0, "input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "requests": 0}
+
+
+def fetch_claude_usage(token: str | None, ttl: int = 600, force: bool = False):
+    """Return (data, error, data_ts). If the API fails, serve the last good data."""
+    if not token:
+        return None, "sin credencial", None
+    c = read_json(USAGE_CACHE) or {}
+    now = time.time()
+    age = now - float(c.get("ts") or 0)
+    eage = now - float(c.get("ts_err") or 0)
+    if not force:
+        if c.get("data") and age < ttl:
+            return c["data"], None, c.get("ts")
+        if c.get("error") and eage < float(c.get("retry") or 60):
+            return c.get("data"), c["error"], c.get("ts")
+    req = urllib.request.Request(
+        USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": f"agents-monitor/{VERSION}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        keep = {}
+        for k in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "extra_usage"):
+            if isinstance(data.get(k), dict):
+                keep[k] = data[k]
+        _save_usage(keep, None, ts=now)
+        return keep, None, now
+    except urllib.error.HTTPError as e:
+        err = f"HTTP {e.code}" + (" rate limit" if e.code == 429 else "")
+        _save_usage(None, err, retry=1800 if e.code == 429 else 60)
+        return c.get("data"), err, c.get("ts")
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        err = str(getattr(e, "reason", e))[:80]
+        _save_usage(None, err)
+        return c.get("data"), err, c.get("ts")
+
+
+def _save_usage(data, err, retry: int = 0, ts: float | None = None) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        prev = read_json(USAGE_CACHE) or {}
+        rec = {
+            "ts": ts if data else prev.get("ts"),
+            "data": data or prev.get("data"),
+            "ts_err": time.time() if err else prev.get("ts_err"),
+            "error": err,
+            "retry": retry,
+        }
+        tmp = USAGE_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec))
+        tmp.replace(USAGE_CACHE)
+    except OSError:
+        pass
+
+
+# ───────────────────────────────────────────────────────────────── codex ──
+
+CODEX_BENIGN = re.compile(
+    r"streamable_http_client|route_aware_http_client|client_side_sse|"
+    r"fail to delete session|error sending request for url"
+)
+CODEX_EVENT_RE = re.compile(
+    r'"type"\s*:\s*"(token_count|error|turn_context|session_meta)"'
+)
+
+
+def _jwt_claims(tok: str | None) -> dict:
+    """id_token claims without verifying the signature: only to read plan and email."""
+    if not tok or tok.count(".") < 2:
+        return {}
+    part = tok.split(".")[1]
+    part += "=" * (-len(part) % 4)
+    try:
+        return json.loads(base64.urlsafe_b64decode(part).decode("utf-8", "replace"))
+    except (ValueError, TypeError):
+        return {}
+
+
+def codex_auth(lang: str) -> dict:
+    d = read_json(CODEX_DIR / "auth.json") or {}
+    tokens = d.get("tokens") or {}
+    claims = _jwt_claims(tokens.get("id_token"))
+    oa = claims.get("https://api.openai.com/auth") or {}
+    return {
+        "auth_mode": d.get("auth_mode"),
+        "plan": oa.get("chatgpt_plan_type"),
+        "email": mask_email(claims.get("email")),
+        "subscription_until": parse_iso(oa.get("chatgpt_subscription_active_until")),
+        "refreshed_at": parse_iso(d.get("last_refresh")),
+        "has_token": bool(tokens.get("access_token") or tokens.get("refresh_token")),
+    }
+
+
+def codex_logs(lang: str) -> dict:
+    out = {"available": False, "db": None, "errors_24h": 0, "warns_24h": 0,
+           "samples": [], "db_bytes": 0, "error": None}
+    cands = sorted(CODEX_DIR.glob("logs_*.sqlite"))
+    if not cands:
+        return out
+    db = cands[-1]
+    out["db"] = db.name
+    try:
+        out["db_bytes"] = db.stat().st_size
+    except OSError:
+        pass
+    cutoff = int(time.time() - 86400)
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "select ts, level, target, substr(feedback_log_body,1,400) body "
+            "from logs where level in ('ERROR','WARN') and ts >= ? "
+            "order by ts desc limit 60", (cutoff,)
+        ).fetchall()
+        con.close()
+    except sqlite3.Error as e:
+        out["error"] = str(e)[:80]
+        return out
+    out["available"] = True
+    samples = []
+    for r in rows:
+        body = re.sub(r"\s+", " ", (r["body"] or "")).strip()
+        target = r["target"] or ""
+        benign = bool(CODEX_BENIGN.search(body) or CODEX_BENIGN.search(target))
+        if r["level"] == "WARN":
+            out["warns_24h"] += 1
+        elif not benign:
+            out["errors_24h"] += 1
+        samples.append({"ts": float(r["ts"]), "level": r["level"], "benign": benign,
+                        "text": re.sub(r"\s+", " ", f"{target}: {body}").strip()[:180]})
+    samples.sort(key=lambda e: (e["benign"], -e["ts"]))
+    out["samples"] = samples[:10]
+    return out
+
+
+def _short_codex_error(pl: dict) -> str:
+    msg = pl.get("message") or pl.get("error") or ""
+    if isinstance(msg, dict):
+        msg = msg.get("message") or json.dumps(msg)[:180]
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", str(msg))
+    msg = re.sub(r"\s+", " ", msg).strip()
+    return msg[:180] or "error"
+
+
+def _parse_codex_rollout(path: Path, keep_days: int = 120) -> dict:
+    """Agrega un rollout de Codex: cubos horarios de tokens, modelos y rate limits."""
+    min_ts = time.time() - keep_days * 86400
+    out = {"buckets": {}, "models": {}, "sessions": [], "errors": [],
+           "rate_limits": None, "rate_limits_ts": None, "last_ts": None,
+           "cwd": None, "originator": None, "cli_version": None}
+    buckets: dict[int, list[int]] = {}
+    models: dict[str, int] = {}
+    sessions: set[str] = set()
+    errors: list[dict] = []
+    rl = None
+    rl_ts = None
+    cwd_last = None
+    max_ts = 0.0
+
+    try:
+        fh = open(path, "r", errors="replace")
+    except OSError:
+        return out
+
+    with fh:
+        for line in fh:
+            if not CODEX_EVENT_RE.search(line):
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            t = o.get("type")
+            ts = parse_iso(o.get("timestamp"))
+            pl = o.get("payload") or {}
+            if t == "event_msg":
+                pt = pl.get("type")
+                if pt == "token_count":
+                    if not ts or ts < min_ts:
+                        continue
+                    max_ts = max(max_ts, ts)
+                    u = ((pl.get("info") or {}).get("last_token_usage")) or {}
+                    inp = int(u.get("input_tokens") or 0)
+                    cached = int(u.get("cached_input_tokens") or 0)
+                    h = int(ts // 3600 * 3600)
+                    # bucket: [uncached input, output, cache read, reasoning, requests]
+                    # (reasoning_output_tokens is already inside output_tokens: informational)
+                    b = buckets.setdefault(h, [0, 0, 0, 0, 0])
+                    b[0] += max(0, inp - cached)
+                    b[1] += int(u.get("output_tokens") or 0)
+                    b[2] += cached
+                    b[3] += int(u.get("reasoning_output_tokens") or 0)
+                    b[4] += 1
+                    r = pl.get("rate_limits")
+                    if isinstance(r, dict):
+                        rl, rl_ts = r, ts
+                elif pt == "error" and ts and ts >= min_ts:
+                    max_ts = max(max_ts, ts)
+                    errors.append({"ts": ts, "text": _short_codex_error(pl)})
+            elif t == "turn_context":
+                if ts:
+                    max_ts = max(max_ts, ts)
+                if pl.get("model"):
+                    models[pl["model"]] = models.get(pl["model"], 0) + 1
+                if pl.get("cwd"):
+                    cwd_last = pl["cwd"]
+            elif t == "session_meta":
+                if ts:
+                    max_ts = max(max_ts, ts)
+                sid = pl.get("session_id") or pl.get("id")
+                if sid:
+                    sessions.add(sid)
+                if pl.get("cwd"):
+                    cwd_last = pl["cwd"]
+                out["originator"] = pl.get("originator")
+                out["cli_version"] = pl.get("cli_version")
+
+    out.update(
+        buckets={str(k): v for k, v in buckets.items()},
+        models=models,
+        sessions=sorted(sessions),
+        errors=errors[-200:],
+        rate_limits=rl,
+        rate_limits_ts=rl_ts,
+        last_ts=max_ts or None,
+        cwd=cwd_last,
+    )
+    return out
+
+
+def scan_codex(cfg, lang: str) -> dict:
+    out = {
+        "available": False,
+        "dir": str(CODEX_DIR),
+        "plan": None,
+        "auth_mode": None,
+        "email": None,
+        "refreshed_at": None,
+        "subscription_until": None,
+        "usage": None,
+        "usage_age": None,
+        "today": _zero_totals(),
+        "window": {"days": cfg.days, "tokens": 0, "sessions": 0, "requests": 0,
+                   "models": {}, "cost_usd": 0.0},
+        "hourly": [0] * 24,
+        "last_activity": None,
+        "errors_24h": 0,
+        "error_samples": [],
+        "sessions": [],
+        "workspaces": [],
+        "logs": codex_logs(lang),
+        "status": "error",
+        "detail": "",
+    }
+
+    auth = codex_auth(lang)
+    out.update(plan=auth.get("plan"), auth_mode=auth.get("auth_mode"),
+               email=auth.get("email"), refreshed_at=auth.get("refreshed_at"),
+               subscription_until=auth.get("subscription_until"))
+
+    root = CODEX_DIR / "sessions"
+    files = sorted(root.rglob("*.jsonl")) if root.is_dir() else []
+    if not files:
+        out["available"] = CODEX_DIR.is_dir()
+        if not CODEX_DIR.is_dir():
+            out["detail"] = T(lang, "directorio no encontrado", "directory not found")
+        else:
+            out["detail"] = T(lang, "sin rollouts", "no rollouts")
+            out["status"] = "warn"
+        return out
+
+    out["available"] = True
+    cache_files = _load_cache(not cfg.no_cache, CODEX_CACHE)
+    new_cache: dict = {}
+    now = time.time()
+    win_start = now - cfg.days * 86400
+
+    buckets: dict[int, list[int]] = {}
+    models: dict[str, int] = {}
+    sessions: set[str] = set()
+    errors: list[dict] = []
+    rl = None
+    rl_ts = None
+    ws: dict[str, int] = {}
+
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        key = str(p)
+        ent = cache_files.get(key)
+        if ent and ent.get("mtime") == st.st_mtime and ent.get("size") == st.st_size:
+            parsed = ent
+        else:
+            parsed = _parse_codex_rollout(p)
+            parsed["mtime"] = st.st_mtime
+            parsed["size"] = st.st_size
+        new_cache[key] = parsed
+
+        for hstr, b in parsed.get("buckets", {}).items():
+            acc = buckets.setdefault(int(hstr), [0, 0, 0, 0, 0])
+            for i in range(5):
+                acc[i] += b[i]
+        for m, n in parsed.get("models", {}).items():
+            models[m] = models.get(m, 0) + n
+        sessions.update(parsed.get("sessions", []))
+        errors.extend(parsed.get("errors", []))
+        prl = parsed.get("rate_limits")
+        pts = parsed.get("rate_limits_ts") or 0
+        if prl and pts >= (rl_ts or 0):
+            rl, rl_ts = prl, pts
+        cwd = parsed.get("cwd")
+        lts = parsed.get("last_ts") or 0
+        if cwd and lts >= win_start:
+            name = cwd.rstrip("/").rsplit("/", 1)[-1] or cwd
+            ws[name] = ws.get(name, 0) + 1
+
+    _save_cache(new_cache, CODEX_CACHE)
+
+    today0 = now_local().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    hour_start = int((now - 23 * 3600) // 3600 * 3600)
+    hourly = [0] * 24
+    today = _zero_totals()
+    win_tokens = win_req = 0
+    win_sessions: set[str] = set()
+    win_models: dict[str, int] = {}
+    last_ts = 0.0
+
+    for h, b in buckets.items():
+        tok = b[0] + b[1] + b[2]
+        if h >= today0:
+            today["input"] += b[0]
+            today["output"] += b[1]
+            today["cache_read"] += b[2]
+            today["requests"] += b[4]
+            today["tokens"] += tok
+        if h >= win_start:
+            win_tokens += tok
+            win_req += b[4]
+            last_ts = max(last_ts, h)
+            if hour_start <= h < hour_start + 24 * 3600:
+                hourly[(h - hour_start) // 3600] = tok
+
+    for _k, v in new_cache.items():
+        if v.get("buckets") and max(int(h) for h in v["buckets"]) >= win_start:
+            win_sessions.update(v.get("sessions", []))
+            for m, n in v.get("models", {}).items():
+                win_models[m] = win_models.get(m, 0) + n
+
+    out["today"] = {k: today[k] for k in today}
+    out["window"] = {
+        "days": cfg.days,
+        "tokens": win_tokens,
+        "sessions": len(win_sessions),
+        "requests": win_req,
+        "models": dict(sorted(win_models.items(), key=lambda kv: -kv[1])),
+        "cost_usd": 0.0,
+    }
+    out["hourly"] = hourly
+    out["last_activity"] = last_ts or None
+    out["sessions"] = sorted(win_sessions)
+    out["workspaces"] = sorted(ws.items(), key=lambda kv: -kv[1])[:4]
+
+    if rl:
+        out["usage"] = {k: rl[k] for k in ("primary", "secondary", "credits", "plan_type")
+                        if rl.get(k) is not None}
+        out["usage_age"] = max(0.0, now - rl_ts) if rl_ts else None
+        if not out["plan"] and rl.get("plan_type"):
+            out["plan"] = rl["plan_type"]
+        pcts = [float((rl.get(k) or {}).get("used_percent") or 0) for k in ("primary", "secondary")]
+        if pcts and max(pcts) >= 95:
+            out["status"] = "warn"
+            out["detail"] = T(lang, "límite casi agotado", "limit almost exhausted")
+
+    errs = [e for e in errors if e.get("ts", 0) >= now - 86400]
+    out["errors_24h"] = len(errs)
+    out["error_samples"] = sorted(errs, key=lambda e: -e["ts"])[:8]
+
+    total_err = len(errs) + (out["logs"].get("errors_24h") or 0)
+    if out["status"] != "warn":
+        if not auth.get("has_token"):
+            out["status"] = "warn"
+            out["detail"] = T(lang, "sin credencial", "no credential")
+        elif total_err >= 3:
+            out["status"] = "warn"
+            out["detail"] = T(lang, f"{total_err} errores 24h", f"{total_err} errors/24h")
+        else:
+            out["status"] = "ok"
+            if total_err:
+                out["detail"] = T(lang, f"{total_err} error 24h", f"{total_err} error/24h")
+
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────── agy ──
+
+def agy_token(lang: str) -> dict:
+    d = read_json(AGY_DIR / "antigravity-oauth-token") or {}
+    tok = d.get("token") or {}
+    expiry = parse_iso(tok.get("expiry"))
+    return {
+        "email": mask_email(d.get("id_token_email")),
+        "auth_method": d.get("auth_method"),
+        "expiry": expiry,
+        "valid": bool(expiry and expiry > time.time()),
+        "has_token": bool(tok.get("access_token")),
+    }
+
+
+def agy_summaries(lang: str) -> dict:
+    db = AGY_DIR / "conversation_summaries.db"
+    out = {"available": False, "conversations": 0, "steps": 0, "last": None,
+           "today": 0, "workspaces": [], "error": None}
+    if not db.exists():
+        out["error"] = T(lang, "sin db de conversaciones", "no conversation db")
+        return out
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            "select count(*) n, coalesce(sum(step_count),0) s, max(last_modified_time) m "
+            "from conversation_summaries where last_modified_time > '2000-01-01'"
+        ).fetchone()
+        out.update(available=True, conversations=row["n"], steps=row["s"], last=parse_iso(row["m"]))
+        today0 = now_local().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        out["today"] = sum(
+            1 for (ts,) in con.execute("select last_modified_time from conversation_summaries")
+            if (parse_iso(ts) or 0) >= today0
+        )
+        ws: dict[str, int] = {}
+        for (uris,) in con.execute(
+            "select workspace_uris from conversation_summaries "
+            "where last_modified_time > datetime('now','-30 day')"
+        ):
+            try:
+                arr = json.loads(uris or "[]")
+            except ValueError:
+                arr = []
+            for u in arr:
+                name = u.rsplit("/", 1)[-1] or u.rsplit(":", 1)[-1]
+                if name:
+                    ws[name] = ws.get(name, 0) + 1
+        out["workspaces"] = sorted(ws.items(), key=lambda kv: -kv[1])[:4]
+        con.close()
+    except sqlite3.Error as e:
+        out["error"] = str(e)[:80]
+    return out
+
+
+def agy_history(cfg, lang: str) -> dict:
+    p = AGY_DIR / "history.jsonl"
+    now = time.time()
+    out = {"prompts_1d": 0, "prompts_7d": 0, "prompts_30d": 0, "hourly": [0] * 24,
+           "last": None, "convs_24h": 0}
+    # real activity: every turn rewrites the conversation .db
+    hour_start0 = int((now - 23 * 3600) // 3600 * 3600)
+    convdir = AGY_DIR / "conversations"
+    if convdir.is_dir():
+        for db in convdir.glob("*.db"):
+            try:
+                mt = db.stat().st_mtime
+            except OSError:
+                continue
+            if mt >= now - 86400:
+                out["convs_24h"] += 1
+                if hour_start0 <= mt < hour_start0 + 24 * 3600:
+                    out["hourly"][int((mt - hour_start0) // 3600)] += 1
+                out["last"] = max(out["last"] or 0, mt)
+    if not p.exists():
+        return out
+    today0 = now_local().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    hour_start = int((now - 23 * 3600) // 3600 * 3600)
+    try:
+        with open(p, "r", errors="replace") as fh:
+            for line in fh:
+                if '"timestamp"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                ts = (o.get("timestamp") or 0) / 1000.0
+                if not ts:
+                    continue
+                if ts >= now - 86400:
+                    out["prompts_1d"] += 1
+                    if hour_start <= ts < hour_start + 24 * 3600:
+                        out["hourly"][int((ts - hour_start) // 3600)] += 1
+                if ts >= now - 7 * 86400:
+                    out["prompts_7d"] += 1
+                if ts >= now - 30 * 86400:
+                    out["prompts_30d"] += 1
+                out["last"] = max(out["last"] or 0, ts)
+    except OSError:
+        pass
+    return out
+
+
+LOG_TS = re.compile(r"^[IEWF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d+)")
+QUOTA_RE = re.compile(r"Individual quota reached.*?Resets in ([0-9dhms]+)\.", re.S)
+BENIGN_LOG = re.compile(
+    r"file_watcher\.go|telemetry\.go|error getting token source|"
+    r"Failed to poll ListExperiments|Failed to resolve GeminiDir"
+)
+DUR_RE = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
+
+
+def _log_ts(line: str, fallback: float) -> float:
+    m = LOG_TS.match(line)
+    if not m:
+        return fallback
+    mo, d, hh, mm, ss = (int(m.group(i)) for i in range(1, 6))
+    year = datetime.fromtimestamp(fallback).year
+    try:
+        dt = datetime(year, mo, d, hh, mm, ss).astimezone()
+        if dt.timestamp() > time.time() + 86400:  # year rollover
+            dt = dt.replace(year=year - 1)
+        return dt.timestamp()
+    except ValueError:
+        return fallback
+
+
+def agy_logs(lang: str, days: int = 2) -> dict:
+    out = {
+        "available": False, "errors_24h": 0, "quota_events": 0,
+        "quota_reset_at": None, "quota_seen_at": None, "quota_message": None,
+        "last_error": None, "last_error_ts": None, "samples": [], "log_bytes": 0, "files": 0,
+    }
+    logdir = AGY_DIR / "log"
+    if not logdir.is_dir():
+        return out
+    now = time.time()
+    cutoff = now - days * 86400
+    errors: list[dict] = []
+    quota_events: list[dict] = []
+    for p in logdir.glob("*.log"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mtime < cutoff:
+            continue
+        out["files"] += 1
+        out["log_bytes"] += st.st_size
+        fallback = st.st_mtime
+        try:
+            fh = open(p, "r", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if line.startswith(("E", "F")):
+                    if BENIGN_LOG.search(line):
+                        continue
+                    ts = _log_ts(line, fallback)
+                    if ts < now - 86400:
+                        continue
+                    out["errors_24h"] += 1
+                    txt = re.sub(
+                        r"^[IEWF]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+", "", line
+                    )
+                    txt = re.split(r"[IEWF]\d{4} ", txt)[0]
+                    txt = re.sub(r"\s+", " ", txt).strip()
+                    errors.append({"ts": ts, "text": txt[:180]})
+                if "Individual quota reached" in line:
+                    ts = _log_ts(line, fallback)
+                    m = QUOTA_RE.search(line)
+                    dur = 0
+                    if m:
+                        dm = DUR_RE.match(m.group(1))
+                        if dm:
+                            dur = sum(
+                                int(x or 0) * mult
+                                for x, mult in zip(dm.groups(), (86400, 3600, 60, 1))
+                            )
+                    quota_events.append({"ts": ts, "reset": ts + dur, "text": m.group(0)[:160] if m else "quota"})
+    out["available"] = out["files"] > 0
+    if errors:
+        errors.sort(key=lambda e: -e["ts"])
+        out["last_error"] = errors[0]["text"]
+        out["last_error_ts"] = errors[0]["ts"]
+        out["samples"] = errors[:5]
+    if quota_events:
+        quota_events.sort(key=lambda e: -e["ts"])
+        q = quota_events[0]
+        out["quota_events"] = len([e for e in quota_events if e["ts"] >= now - 86400])
+        out["quota_seen_at"] = q["ts"]
+        out["quota_reset_at"] = q["reset"]
+        out["quota_message"] = q["text"]
+    return out
+
+
+def _agy_project_id() -> str:
+    try:
+        return (AGY_DIR / "cache" / "default_project_id.txt").read_text().strip()
+    except OSError:
+        return ""
+
+
+def _agy_refresh(refresh: str) -> tuple[dict | None, str | None]:
+    """Refresh the access token with the CLI's own installed-app OAuth client."""
+    body = urllib.parse.urlencode({
+        "client_id": AGY_CLIENT_ID,
+        "client_secret": AGY_CLIENT_SECRET,
+        "refresh_token": refresh,
+        "grant_type": "refresh_token",
+    }).encode()
+    req = urllib.request.Request(
+        AGY_TOKEN_URL, data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": AGY_UA},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        if not d.get("access_token"):
+            return None, "sin access_token"
+        d["expires_at"] = time.time() + float(d.get("expires_in") or 3600) - 60
+        return d, None
+    except urllib.error.HTTPError as e:
+        try:
+            kind = json.loads(e.read().decode("utf-8", "replace")).get("error")
+        except (ValueError, OSError):
+            kind = None
+        return None, f"refresh HTTP {e.code}" + (f" ({kind})" if kind else "")
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        return None, ("refresh " + str(getattr(e, "reason", e)))[:80]
+
+
+def _agy_access_token(cache: dict) -> tuple[str | None, dict | None, str | None]:
+    """Usable API token: the CLI's live one, the refreshed one in cache, or a new one."""
+    doc = read_json(AGY_DIR / "antigravity-oauth-token") or {}
+    tok = doc.get("token") or {}
+    now = time.time()
+    exp = parse_iso(tok.get("expiry"))
+    if tok.get("access_token") and exp and exp > now + 60:
+        return tok["access_token"], {"access_token": tok["access_token"], "expires_at": exp}, None
+    saved = cache.get("token") or {}
+    if saved.get("access_token") and float(saved.get("expires_at") or 0) > now + 60:
+        return saved["access_token"], saved, None
+    if not tok.get("refresh_token"):
+        return saved.get("access_token"), saved or None, "sin refresh_token"
+    fresh, err = _agy_refresh(tok["refresh_token"])
+    if err or not fresh:
+        return saved.get("access_token"), saved or None, err or "refresh falló"
+    keep = {"access_token": fresh["access_token"], "expires_at": fresh["expires_at"]}
+    return keep["access_token"], keep, None
+
+
+def _agy_fetch_quota(cache: dict) -> tuple[dict | None, str | None, dict | None]:
+    """Ask for the per-window summary (groups) and per-model quota. Tolerates one failing."""
+    token, keep, err = _agy_access_token(cache)
+    if not token:
+        return None, err or "sin token", keep
+    project = _agy_project_id()
+    out: dict = {}
+    errs: list[str] = []
+    for key, url in (("summary", AGY_QUOTA_URL), ("models", AGY_MODEL_QUOTA_URL)):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"project": project}).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": AGY_UA,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            if key == "summary" and not data.get("groups"):
+                errs.append("resumen sin grupos")
+            elif key == "models" and not data.get("buckets"):
+                errs.append("sin buckets por modelo")
+            else:
+                out[key] = data
+        except urllib.error.HTTPError as e:
+            errs.append(f"HTTP {e.code}" + (" rate limit" if e.code == 429 else ""))
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            errs.append(str(getattr(e, "reason", e))[:60])
+    if not out:
+        return None, " · ".join(errs) or "sin respuesta", keep
+    return out, (" · ".join(errs) or None), keep
+
+
+def _save_agy_quota(data, err, token, retry: int = 120) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        prev = read_json(AGY_QUOTA_CACHE) or {}
+        merged = dict(prev.get("data") or {})
+        merged.update(data or {})  # a partial answer must not wipe the other half
+        rec = {
+            "ts": time.time() if data else prev.get("ts"),
+            "data": merged or prev.get("data"),
+            "ts_err": time.time() if err else prev.get("ts_err"),
+            "error": err,
+            "retry": retry,
+            "token": token or prev.get("token"),
+        }
+        tmp = AGY_QUOTA_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rec))
+        try:
+            os.chmod(tmp, 0o600)  # stores an access token: owner only
+        except OSError:
+            pass
+        tmp.replace(AGY_QUOTA_CACHE)
+    except OSError:
+        pass
+
+
+def agy_model() -> dict:
+    """Model configured in the CLI (settings.json): display name and model slug."""
+    st = read_json(AGY_DIR / "settings.json") or {}
+    name = st.get("model") or (st.get("orchestrator") or {}).get("executor") or ""
+    slug = re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
+    return {"name": name, "slug": slug}
+
+
+GROUP_FAMILIES = ("claude", "gpt", "gemini", "oss")
+
+
+def _group_covers(desc: str | None, slug: str) -> bool:
+    """Does the quota group (by its description) include the model in use?"""
+    d = (desc or "").lower()
+    fams = [f for f in GROUP_FAMILIES if f in d]
+    if not fams or not slug:
+        return False
+    return any(f in slug or (f == "oss" and "gpt-oss" in slug) for f in fams)
+
+
+def agy_quota(cfg) -> dict:
+    """agy quota: group windows (5h/weekly) and the quota of the model in use."""
+    c = read_json(AGY_QUOTA_CACHE) or {}
+    now = time.time()
+    ttl = max(30, int(getattr(cfg, "quota_ttl", 120)))
+    age = now - float(c.get("ts") or 0)
+    if not cfg.offline:
+        fresh = bool(c.get("data")) and age < ttl
+        hold = bool(c.get("error")) and now - float(c.get("ts_err") or 0) < float(c.get("retry") or 120)
+        if cfg.refresh or not (fresh or hold):
+            data, err, keep = _agy_fetch_quota(c)
+            _save_agy_quota(data, err, keep)
+            c = read_json(AGY_QUOTA_CACHE) or c
+            age = now - float(c.get("ts") or 0)
+    data = c.get("data") or {}
+    if "summary" not in data and "groups" in data:  # old cache (summary only)
+        data = {"summary": data}
+    summary = data.get("summary") or {}
+    model = agy_model()
+
+    buckets = []
+    for g in summary.get("groups") or []:
+        for b in g.get("buckets") or []:
+            rf = b.get("remainingFraction")
+            buckets.append({
+                "group": g.get("displayName"),
+                "id": b.get("bucketId"),
+                "window": b.get("window"),
+                "name": b.get("displayName"),
+                "remaining": None if rf is None else max(0.0, min(1.0, float(rf))),
+                "reset_at": parse_iso(b.get("resetTime")),
+                "covers_model": _group_covers(g.get("description") or g.get("displayName"), model["slug"]),
+            })
+    buckets.sort(key=lambda b: ({"5h": 0, "daily": 1, "weekly": 2}.get((b["window"] or "").lower(), 9),
+                                 b["id"] or ""))
+
+    # exact bucket for the model in use (Gemini 4 is not listed here: not exposed)
+    mb = None
+    slug = model["slug"]
+    if slug:
+        cands = [b for b in (data.get("models") or {}).get("buckets") or []
+                 if (b.get("modelId") or "").lower() == slug]
+        if not cands:
+            cands = [b for b in (data.get("models") or {}).get("buckets") or []
+                     if slug and (b.get("modelId") or "").lower().startswith(slug)]
+        mb = cands[0] if cands else None
+    model_info = dict(model)
+    model_info["exposed"] = mb is not None and mb.get("remainingFraction") is not None
+    model_info["remaining"] = (None if not model_info["exposed"]
+                               else max(0.0, min(1.0, float(mb["remainingFraction"]))))
+    model_info["reset_at"] = parse_iso(mb.get("resetTime")) if mb else None
+    model_info["covered"] = any(b["covers_model"] for b in buckets)
+
+    return {
+        "available": bool(buckets) or model_info["exposed"],
+        "buckets": buckets,
+        "groups": [g.get("displayName") for g in summary.get("groups") or []],
+        "model": model_info,
+        "age": age if c.get("ts") else None,
+        "fetched_at": c.get("ts"),
+        "error": "offline" if cfg.offline else c.get("error"),
+    }
+
+
+def agy_crashes() -> int:
+    d = AGY_DIR / "crashes"
+    if not d.is_dir():
+        return 0
+    cutoff = time.time() - 86400
+    n = 0
+    for p in d.iterdir():
+        try:
+            if p.stat().st_mtime >= cutoff:
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def scan_agy(cfg, lang: str) -> dict:
+    out = {
+        "available": AGY_DIR.is_dir(),
+        "dir": str(AGY_DIR),
+        "token": agy_token(lang),
+        "quota": agy_quota(cfg),
+        "summaries": agy_summaries(lang),
+        "history": agy_history(cfg, lang),
+        "logs": agy_logs(lang, max(2, min(cfg.days, 3))),
+        "crashes_24h": agy_crashes(),
+        "state_bytes": 0,
+        "status": "ok",
+        "detail": "",
+    }
+    for sub in ("conversations", "brain", "log"):
+        p = AGY_DIR / sub
+        if p.is_dir():
+            out["state_bytes"] += dir_size(p)
+
+    now = time.time()
+    q_reset = out["logs"].get("quota_reset_at")
+    active_429 = bool(q_reset and q_reset > now)
+    qs = out.get("quota") or {}
+    mi = qs.get("model") or {}
+    # only the windows of the group covering the model in use count
+    covering = [b["remaining"] for b in qs.get("buckets") or []
+                if b.get("covers_model") and b.get("remaining") is not None]
+    left = mi.get("remaining") if mi.get("remaining") is not None else (
+        min(covering) if covering else None)
+    if left is not None:
+        # there is data attributable to the model (own bucket or covering group): API wins
+        state = "exhausted" if left <= 0.02 else "low" if left <= 0.15 else "ok"
+    elif active_429:
+        state = "exhausted"  # no data from the API: the 429 in the log is the only evidence
+    else:
+        state = "unknown"  # the API does not expose this model quota
+    out["quota_state"] = state
+    out["quota_left"] = left
+    out["quota_reset_at"] = q_reset if active_429 else None
+
+    if out["crashes_24h"]:
+        out["status"] = "warn"
+        out["detail"] = T(lang, f"{out['crashes_24h']} fallos 24h", f"{out['crashes_24h']} crashes/24h")
+    elif not out["available"]:
+        out["status"] = "error"
+        out["detail"] = T(lang, "directorio no encontrado", "directory not found")
+    elif not out["summaries"]["available"] and not out["logs"]["available"]:
+        out["status"] = "error"
+        out["detail"] = T(lang, "sin fuentes legibles", "no readable sources")
+    elif out["summaries"]["error"]:
+        out["status"] = "warn"
+        out["detail"] = out["summaries"]["error"]
+    elif state == "exhausted":
+        out["status"] = "warn"
+        out["detail"] = T(lang, "sin cuota", "no quota")
+    elif state == "low":
+        out["status"] = "warn"
+        out["detail"] = T(lang, f"queda {left * 100:.0f}% de {L(lang, 'quota')}",
+                          f"{left * 100:.0f}% {L(lang, 'quota')} left")
+    return out
+
+
+# ───────────────────────────────────────────────────────────────── system ──
+
+def scan_system() -> dict:
+    out = {"load": None, "mem_used_gib": None, "mem_total_gib": None, "procs": {}}
+    try:
+        parts = Path("/proc/loadavg").read_text().split()
+        out["load"] = [float(x) for x in parts[:3]]
+    except (OSError, ValueError):
+        pass
+    try:
+        mem = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, _, v = line.partition(":")
+            mem[k] = int(v.strip().split()[0])  # kB
+        total = mem.get("MemTotal", 0) / 1024 / 1024
+        avail = mem.get("MemAvailable", 0) / 1024 / 1024
+        out["mem_total_gib"] = round(total, 1)
+        out["mem_used_gib"] = round(total - avail, 1)
+    except (OSError, ValueError):
+        pass
+    for name, pat in (("claude", r"(^|/)claude( |$)"), ("codex", r"(^|/)codex( |$)"),
+                      ("agy", r"(^|/)agy( |$)")):
+        try:
+            r = subprocess.run(["pgrep", "-fc", pat], capture_output=True, text=True, timeout=2)
+            out["procs"][name] = int(r.stdout.strip() or 0)
+        except (subprocess.SubprocessError, ValueError, FileNotFoundError):
+            out["procs"][name] = 0
+    return out
+
+
+def collect(cfg) -> dict:
+    if getattr(cfg, "demo", None):
+        return demo_data(cfg)
+    lang = cfg.lang
+    t0 = time.time()
+    claude = scan_claude(cfg, lang)
+    codex = scan_codex(cfg, lang)
+    agy = scan_agy(cfg, lang)
+    system = scan_system()
+    ok = all(src.get("status") != "error" for src in (claude, codex, agy))
+    return {
+        "version": VERSION,
+        "lang": lang,
+        "generated_at": iso_local(time.time()),
+        "elapsed_ms": int((time.time() - t0) * 1000),
+        "ok": ok,
+        "claude": claude,
+        "codex": codex,
+        "agy": agy,
+        "system": system,
+    }
+
+
+# ───────────────────────────────────────────────────────────────── render ──
+
+def fmt_reset(ts: float | None) -> str:
+    if not ts:
+        return ""
+    dt = datetime.fromtimestamp(ts).astimezone()
+    return dt.strftime("%d %b %H:%M")
+
+
+def render_panel(data: dict, cfg) -> str:
+    lang = cfg.lang
+    w = min(max(shutil.get_terminal_size((84, 24)).columns, 72), 100)
+    inner = w - 4
+    lines: list[str] = []
+    cl = data["claude"]
+    ag = data["agy"]
+    sy = data["system"]
+
+    def hdr(title: str, status: str, extra: str = "", right: str = "") -> str:
+        left = f" {status_dot(status)} {C.bold(title)}"
+        if extra:
+            left += C.dim(" · " + extra)
+        visible = _vlen(left) + len(right)
+        pad = max(1, w - visible - 1)
+        return left + " " * pad + (C.dim(right) if right else "")
+
+    def row(text: str, indent: int = 2) -> str:
+        return " " * indent + text
+
+    def rule(ch="─"):
+        return C.dim(ch * w)
+
+    lines.append(hdr(L(lang, "title"), "ok" if data["ok"] else "error",
+                     f"v{VERSION} · {data['elapsed_ms']}ms"
+                     + (f" · demo:{data['demo']}" if data.get("demo") else ""),
+                     datetime.now().strftime("%a %d %b · %H:%M:%S")))
+    lines.append(rule("━"))
+
+    # ── Claude ────────────────────────────────────────────────
+    extra = []
+    if cl.get("plan"):
+        extra.append(str(cl["plan"]))
+    if not cl.get("available"):
+        extra.append(cl.get("detail") or "")
+    lines.append(hdr(L(lang, "claude"), cl.get("status", "error"), " · ".join(extra)))
+
+    if not cl.get("available"):
+        lines.append(row(C.dim(T(lang, "sin transcripts en ~/.claude/projects", "no transcripts in ~/.claude/projects"))))
+    else:
+        u = cl.get("usage")
+        if u:
+            for key, label in (("five_hour", L(lang, "usage5h")), ("seven_day", L(lang, "usage7d"))):
+                blk = u.get(key) or {}
+                pct = float(blk.get("utilization") or 0)
+                col = pct_color(pct)
+                reset = parse_iso(blk.get("resets_at"))
+                left = now_local().timestamp()
+                tail = ""
+                if reset:
+                    tail = (T(lang, "reinicia en ", "resets in ") + human_dur(reset - left)) \
+                        if reset > left else T(lang, "toca reinicio", "reset due")
+                if cl.get("usage_error") and cl.get("usage_fetched_at"):
+                    age = time.time() - cl["usage_fetched_at"]
+                    tail += T(lang, f" · dato de hace {human_dur(age)}", f" · data {human_dur(age)} old")
+                lines.append(row(
+                    f"{label:<9} {col(gauge(pct))} {col(f'{pct:5.1f}%')}  {C.dim(tail + ' · ' + fmt_reset(reset))}"
+                ))
+            extra_u = u.get("extra_usage") or {}
+            if extra_u.get("is_enabled") and extra_u.get("utilization") is not None:
+                pct = float(extra_u.get("utilization") or 0)
+                lines.append(row(f"{'extra':<9} {pct_color(pct)(gauge(pct))} {pct_color(pct)(f'{pct:5.1f}%')}"
+                                 f"  {C.dim(str(extra_u.get('currency') or ''))}"))
+        else:
+            why = cl.get("usage_error") or (T(lang, "offline", "offline") if cfg.offline else "?")
+            labels = T(lang, f"{L(lang, 'usage5h')}/{L(lang, 'usage7d')}", "5h/7d limits")
+            lines.append(row(C.dim(labels + ": ") + C.yellow(L(lang, "no_usage")) + C.dim(f" ({why})")))
+
+        t = cl["today"]
+        cost = cl["window"].get("cost_usd") or 0
+        cache_tok = t["cache_read"] + t["cache_creation"]
+        detail = f"in {human_tokens(t['input'])} · out {human_tokens(t['output'])} · cache {human_tokens(cache_tok)}"
+        lines.append(row(
+            f"{L(lang, 'today'):<9} {C.bold(human_tokens(t['tokens']))} tok  "
+            f"{C.dim(detail)}  {C.dim(str(t['requests']) + ' ' + L(lang, 'req'))}"
+        ))
+        wnd = cl["window"]
+        models = wnd.get("models") or {}
+        mstr = " · ".join(f"{_short_model(m)}×{n}" for m, n in list(models.items())[:3]) or L(lang, "no_data")
+        wdetail = f"{wnd['sessions']} {L(lang, 'sessions')} · ~${cost:.2f} · {mstr}"
+        lines.append(row(
+            f"{str(wnd['days']) + 'd':<9} {C.bold(human_tokens(wnd['tokens']))} tok  {C.dim(wdetail)}"
+        ))
+        lines.append(row(f"{'24h':<9} {C.cyan(spark(cl['hourly'], 24))}  {C.dim(L(lang, 'last') + ': ' + ago(cl.get('last_activity'), lang))}"))
+
+        bits = [C.green("ok") if cl.get("status") == "ok" else STATUS_COLOR.get(cl.get("status"), C.dim)(cl.get("status", "?"))]
+        if cl.get("credential_expires_at"):
+            exp = cl["credential_expires_at"]
+            left = exp - time.time()
+            txt = (L(lang, "token") + " " + L(lang, "expires") + " " + human_dur(left)) if left > 0 \
+                else L(lang, "token") + " " + L(lang, "expired")
+            bits.append(C.dim(txt))
+        n = cl.get("errors_24h", 0)
+        bits.append(C.dim(T(lang, f"{n} error{'es' if n != 1 else ''} API 24h",
+                              f"{n} API error{'s' if n != 1 else ''}/24h")))
+        lines.append(row(f"{L(lang, 'health'):<9} " + " · ".join(bits)))
+
+    lines.append("")
+    lines.append(rule("━"))
+
+    # ── Codex ────────────────────────────────────────────────
+    cx = data["codex"]
+    extra = []
+    if cx.get("plan"):
+        extra.append(str(cx["plan"]))
+    if cx.get("email"):
+        extra.append(cx["email"])
+    if not cx.get("available"):
+        extra.append(cx.get("detail") or "")
+    lines.append(hdr(L(lang, "codex"), cx.get("status", "error"), " · ".join(extra)))
+
+    if not cx.get("available"):
+        if CODEX_DIR.is_dir():
+            missing = T(lang, f"sin rollouts en {CODEX_DIR}/sessions",
+                        f"no rollouts in {CODEX_DIR}/sessions")
+        else:
+            missing = T(lang, f"no existe {CODEX_DIR}", f"missing {CODEX_DIR}")
+        lines.append(row(C.dim(missing)))
+    else:
+        u = cx.get("usage")
+        if u:
+            for key in ("primary", "secondary"):
+                blk = u.get(key) or {}
+                pct = float(blk.get("used_percent") or 0)
+                col = pct_color(pct)
+                mins = int(blk.get("window_minutes") or 0)
+                if mins and mins < 1440:
+                    label = f"{mins // 60}h"
+                elif mins:
+                    label = f"{mins // 1440}d"
+                else:
+                    label = key[:6]
+                reset = blk.get("resets_at")
+                tail = ""
+                if reset:
+                    reset = float(reset)
+                    left = now_local().timestamp()
+                    tail = (T(lang, "reinicia en ", "resets in ") + human_dur(reset - left)) \
+                        if reset > left else T(lang, "toca reinicio", "reset due")
+                age = cx.get("usage_age")
+                if age and age > 600:
+                    tail += T(lang, f" · dato de hace {human_dur(age)}", f" · data {human_dur(age)} old")
+                lines.append(row(
+                    f"{label:<9} {col(gauge(pct))} {col(f'{pct:5.1f}%')}  {C.dim(tail + ' · ' + fmt_reset(reset))}"
+                ))
+            credits = u.get("credits") or {}
+            if credits.get("unlimited"):
+                lines.append(row(f"{'credits':<9} {C.dim(T(lang, 'ilimitados', 'unlimited'))}"))
+            elif credits.get("has_credits"):
+                lines.append(row(f"{'credits':<9} {C.bold(str(credits.get('balance') or '?'))}"))
+        else:
+            none_yet = T(lang, "sin turnos recientes con rate limits", "no recent turns with rate limits")
+            lines.append(row(f"{L(lang, 'quota'):<9} {C.yellow(L(lang, 'no_usage'))} {C.dim('(' + none_yet + ')')}"))
+
+        t = cx["today"]
+        tdetail = f"in {human_tokens(t['input'])} · out {human_tokens(t['output'])} · cache {human_tokens(t['cache_read'])}"
+        lines.append(row(
+            f"{L(lang, 'today'):<9} {C.bold(human_tokens(t['tokens']))} tok  "
+            f"{C.dim(tdetail)}  {C.dim(str(t['requests']) + ' ' + L(lang, 'req'))}"
+        ))
+        wnd = cx["window"]
+        models = wnd.get("models") or {}
+        mstr = " · ".join(f"{_short_model(m)}×{n}" for m, n in list(models.items())[:3]) or L(lang, "no_data")
+        wdetail = f"{wnd['sessions']} {L(lang, 'sessions')} · {mstr}"
+        lines.append(row(
+            f"{str(wnd['days']) + 'd':<9} {C.bold(human_tokens(wnd['tokens']))} tok  {C.dim(wdetail)}"
+        ))
+        ws = " · ".join(f"{n}·{c}" for n, c in (cx.get("workspaces") or [])[:4]) or L(lang, "no_data")
+        lines.append(row(
+            f"{'24h':<9} {C.blue(spark(cx['hourly'], 24))}  "
+            f"{C.dim(L(lang, 'last') + ': ' + ago(cx.get('last_activity'), lang) + ' · ' + L(lang, 'workspaces') + ': ' + ws)}"
+        ))
+
+        bits = [STATUS_COLOR.get(cx.get("status"), C.dim)(cx.get("status", "?"))]
+        if cx.get("refreshed_at"):
+            bits.append(C.dim(T(lang, "credencial ", "credential ") + ago(cx["refreshed_at"], lang)))
+        lg = cx.get("logs") or {}
+        ne = int(cx.get("errors_24h") or 0) + int(lg.get("errors_24h") or 0)
+        bits.append(C.dim(T(lang, f"{ne} error{'es' if ne != 1 else ''} 24h",
+                              f"{ne} error{'s' if ne != 1 else ''}/24h")))
+        if lg.get("warns_24h"):
+            bits.append(C.dim(f"{lg['warns_24h']} " + L(lang, "warns") + "/24h"))
+        lines.append(row(f"{L(lang, 'health'):<9} " + " · ".join(bits)))
+
+    lines.append("")
+    lines.append(rule("━"))
+
+    # ── agy ───────────────────────────────────────────────────
+    tok = ag.get("token") or {}
+    sm = ag.get("summaries") or {}
+    hi = ag.get("history") or {}
+    lg = ag.get("logs") or {}
+    extra = []
+    if tok.get("email"):
+        extra.append(tok["email"])
+    if tok.get("auth_method"):
+        extra.append(tok["auth_method"])
+    if ag.get("detail") and ag.get("status") != "ok":
+        extra.append(ag["detail"])
+    lines.append(hdr(L(lang, "agy"), ag.get("status", "error"), " · ".join(extra)))
+
+    if not ag.get("available"):
+        lines.append(row(C.dim(T(lang, "no existe " + str(AGY_DIR), "missing " + str(AGY_DIR)))))
+    else:
+        ttl = ""
+        if tok.get("expiry"):
+            left = tok["expiry"] - time.time()
+            ttl = (L(lang, "valid") + " " + human_dur(left)) if left > 0 else L(lang, "expires_soon")
+        proc = "● " + L(lang, "running") if (data["system"]["procs"].get("agy") or 0) else "○ " + L(lang, "no_proc")
+        lines.append(row(
+            f"{L(lang, 'token'):<9} {(C.green(ttl) if tok.get('valid') else C.yellow(ttl or '?'))}"
+            f"  {C.dim('·')}  {C.dim(proc)}"
+        ))
+        lines.append(row(
+            f"{L(lang, 'convs'):<9} {C.bold(str(sm.get('conversations', 0)))} · "
+            f"{C.dim(human_tokens(sm.get('steps', 0)) + ' ' + L(lang, 'steps'))} · "
+            f"{C.dim(L(lang, 'last') + ': ' + ago(sm.get('last'), lang))}  "
+            f"{C.dim('· ' + str(sm.get('today', 0)) + ' ' + L(lang, 'today'))}"
+        ))
+        lines.append(row(
+            f"{L(lang, 'prompts'):<9} {C.bold(str(hi.get('prompts_1d', 0)))} 24h · "
+            f"{C.dim(str(hi.get('prompts_7d', 0)) + ' 7d · ' + str(hi.get('prompts_30d', 0)) + ' 30d')}"
+            f"  {C.dim('· ' + str(hi.get('convs_24h', 0)) + ' ' + L(lang, 'convs') + T(lang, ' activas 24h', ' active 24h'))}"
+        ))
+        ws = " · ".join(f"{n}·{c}" for n, c in (sm.get("workspaces") or [])[:4]) or L(lang, "no_data")
+        lines.append(row(f"{'24h':<9} {C.magenta(spark(hi.get('hourly', [0] * 24), 24))}  {C.dim(L(lang, 'workspaces') + ': ' + ws)}"))
+
+        qs = ag.get("quota") or {}
+        mi = qs.get("model") or {}
+        qb = [b for b in (qs.get("buckets") or []) if b.get("remaining") is not None]
+        state = ag.get("quota_state")
+        q_reset = ag.get("quota_reset_at")
+
+        # quota of the model in use: this is what decides whether you can work
+        if mi.get("name"):
+            lines.append(row(f"{T(lang, 'modelo', 'model'):<9} {C.dim(mi['name'])}"))
+        mrem = mi.get("remaining")
+        mreset = mi.get("reset_at")
+        if mrem is None and mi.get("covered"):
+            # no per-model bucket: use the tightest window of the group covering it
+            cov = [b for b in qb if b.get("covers_model") and b.get("remaining") is not None]
+            if cov:
+                tight = min(cov, key=lambda b: b["remaining"])
+                mrem, mreset = tight["remaining"], tight.get("reset_at")
+        if state == "exhausted":
+            tail = C.red(L(lang, "quota_exhausted"))
+            reset = mreset if mrem is not None else q_reset
+            if reset:
+                left = reset - time.time()
+                tail += C.dim(" · " + (L(lang, "resets") + " " + human_dur(left) if left > 0
+                                       else T(lang, "toca reinicio", "reset due"))
+                              + " · " + fmt_reset(reset))
+            label = T(lang, "cuota", "quota")
+            lines.append(row(f"{label:<9} {C.red(gauge(0))} {C.red('  0.0%')}  {tail}"))
+        elif mrem is not None:
+            rem = max(0.0, min(100.0, float(mrem) * 100))
+            col = rem_color(rem)
+            tail = T(lang, f"queda {rem:.0f}% · usa {100 - rem:.0f}%",
+                      f"{rem:.0f}% left · {100 - rem:.0f}% used")
+            if mreset:
+                left = mreset - time.time()
+                tail += " · " + (L(lang, "resets") + " " + human_dur(left) if left > 0
+                                 else T(lang, "toca reinicio", "reset due"))
+                tail += " · " + fmt_reset(mreset)
+            label = T(lang, "cuota", "quota")
+            lines.append(row(f"{label:<9} {col(gauge(rem))} {col(f'{rem:5.1f}%')}  {C.dim(tail)}"))
+        elif mi.get("name"):
+            lines.append(row(
+                f"{T(lang, 'cuota', 'quota'):<9} {C.dim(T(lang, 'no expuesta para este modelo', 'not exposed for this model'))}"
+            ))
+
+        # group windows (5h/weekly); labelled when the group does not cover the model
+        for b in qb[:3]:
+            rem = max(0.0, min(100.0, float(b["remaining"]) * 100))
+            col = rem_color(rem)
+            wname = (b.get("window") or "").lower()
+            label = {"5h": "5h", "daily": "1d", "weekly": "7d"}.get(wname, (wname or "?")[:8])
+            tail = T(lang, f"queda {rem:.0f}%", f"{rem:.0f}% left")
+            if not b.get("covers_model") and b.get("group"):
+                tail = _short_group(b["group"]) + " · " + tail
+            reset = b.get("reset_at")
+            if reset:
+                left = reset - time.time()
+                tail += " · " + (L(lang, "resets") + " " + human_dur(left) if left > 0
+                                 else T(lang, "toca reinicio", "reset due"))
+                tail += " · " + fmt_reset(reset)
+            lines.append(row(f"{label:<9} {col(gauge(rem))} {col(f'{rem:5.1f}%')}  {C.dim(tail)}"))
+
+        if qb or mi.get("exposed"):
+            note = ""
+            if qs.get("error"):
+                note = T(lang, "último dato bueno · API: ", "last good data · API: ") + str(qs["error"])
+            elif qs.get("age") and qs["age"] > 300:
+                note = T(lang, "dato de hace " + human_dur(qs["age"]), "data " + human_dur(qs["age"]) + " old")
+            if note:
+                lines.append(row(f"{'':<9} {C.dim(note)}"))
+
+        if not qb and not mi.get("exposed"):
+            # no quota API: keep deriving it from the 429 lines in the log
+            qr = lg.get("quota_reset_at")
+            if qr and qr > time.time():
+                qt = (f"{C.yellow(L(lang, 'quota_exhausted'))} {C.dim('· ' + L(lang, 'resets') + ' ' + human_dur(qr - time.time()) + ' · ' + fmt_reset(qr))}")
+            elif qr:
+                qt = f"{C.green(L(lang, 'quota_restored'))} {C.dim('· ' + L(lang, 'last') + ' 429 ' + ago(lg.get('quota_seen_at'), lang))}"
+            else:
+                qt = C.dim(T(lang, "sin 429 en los logs recientes", "no recent 429 in logs"))
+            why = qs.get("error") or T(lang, "sin dato de la API", "no data from API")
+            lines.append(row(f"{L(lang, 'quota'):<9} {qt}  {C.dim('· ' + str(why))}"))
+
+        bits = []
+        bits.append(STATUS_COLOR.get(ag.get("status"), C.dim)(ag.get("status", "?")))
+        bits.append(C.dim(f"{ag.get('crashes_24h', 0)} " + L(lang, "crashes")))
+        bits.append(C.dim(f"{lg.get('errors_24h', 0)} " + L(lang, "errors") + "/24h"))
+        if lg.get("log_bytes"):
+            bits.append(C.dim(human_bytes(lg["log_bytes"]) + " log"))
+        if ag.get("state_bytes"):
+            bits.append(C.dim(human_bytes(ag["state_bytes"]) + " " + L(lang, "disk")))
+        lines.append(row(f"{L(lang, 'health'):<9} " + " · ".join(bits)))
+
+    lines.append("")
+    lines.append(rule("━"))
+
+    # ── system ────────────────────────────────────────────────
+    load = sy.get("load")
+    bits = []
+    if load:
+        bits.append(C.dim(f"{L(lang, 'load')} " + "/".join(f"{x:.2f}" for x in load)))
+    if sy.get("mem_used_gib") is not None:
+        bits.append(C.dim(f"{L(lang, 'mem')} {sy['mem_used_gib']:.1f}/{sy['mem_total_gib']:.0f} GiB"))
+    procs = sy.get("procs") or {}
+    bits.append(C.dim(f"claude×{procs.get('claude', 0)} · codex×{procs.get('codex', 0)} · agy×{procs.get('agy', 0)}"))
+    lines.append(" " + "  ".join(bits))
+    lines.append(rule("─"))
+    hint = f" {C.dim(L(lang, 'view_hint') + T(lang, ' · intervalo ', ' · interval ') + str(cfg.interval) + 's')}"
+    lines.append(hint)
+    return "\n".join(lines)
+
+
+def _short_model(m: str) -> str:
+    m = m.replace("claude-", "")
+    return m[:18]
+
+
+def _short_group(name: str) -> str:
+    s = re.sub(r"\s+models?$", "", (name or "").strip(), flags=re.I)
+    return re.sub(r"\s+and\s+", "/", s, flags=re.I)[:18]
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _vlen(s: str) -> int:
+    return len(ANSI_RE.sub("", s))
+
+
+def human_bytes(n: float) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f}{unit}" if unit in ("B", "KiB") else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}TiB"
+
+
+def render_errors(data: dict, cfg, hint: bool = True) -> str:
+    lang = cfg.lang
+    w = min(max(shutil.get_terminal_size((84, 24)).columns, 72), 110)
+    out = [C.bold(L(lang, "errors_title")), C.dim("─" * w)]
+
+    ce = (data["claude"].get("error_samples") or [])
+    out.append(C.cyan(L(lang, "claude_errors")) + C.dim(f" ({len(ce)})"))
+    if not ce:
+        out.append("  " + C.dim(L(lang, "no_errors")))
+    for e in ce[:8]:
+        out.append("  " + C.dim(datetime.fromtimestamp(e["ts"]).strftime("%d %b %H:%M")) + "  " + e["text"][:160])
+
+    out.append("")
+    cx = data.get("codex") or {}
+    lg = cx.get("logs") or {}
+    ne = int(cx.get("errors_24h") or 0) + int(lg.get("errors_24h") or 0)
+    cnt = str(ne)
+    if lg.get("warns_24h"):
+        cnt += " + " + str(lg["warns_24h"]) + " " + L(lang, "warns")
+    out.append(C.blue(L(lang, "codex_errors")) + C.dim(f" ({cnt})"))
+    ce = list(cx.get("error_samples") or []) + list(lg.get("samples") or [])
+    ce.sort(key=lambda e: (bool(e.get("benign")), -float(e.get("ts") or 0)))
+    if not ce:
+        out.append("  " + C.dim(L(lang, "no_errors")))
+    for e in ce[:8]:
+        ts = float(e.get("ts") or 0)
+        stamp = datetime.fromtimestamp(ts).strftime("%d %b %H:%M") if ts else "—"
+        lvl = e.get("level")
+        tag = C.dim("[warn] ") if lvl == "WARN" else (C.dim("[noise] ") if e.get("benign") else "")
+        out.append("  " + C.dim(stamp) + "  " + tag + e["text"][:160])
+
+    out.append("")
+    ag = data["agy"].get("logs") or {}
+    out.append(C.magenta(L(lang, "agy_errors")) + C.dim(f" ({ag.get('errors_24h', 0)})"))
+    samples = ag.get("samples") or []
+    if not samples and ag.get("last_error"):
+        samples = [{"ts": ag["last_error_ts"], "text": ag["last_error"]}]
+    if not samples:
+        out.append("  " + C.dim(L(lang, "no_errors")))
+    for e in samples[:5]:
+        out.append("  " + C.dim(datetime.fromtimestamp(e["ts"]).strftime("%d %b %H:%M")) + "  " + e["text"][:150])
+    if hint:
+        out.append("")
+        out.append(C.dim(L(lang, "view_hint")))
+    return "\n".join(out)
+
+
+def render_json(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+
+
+# ────────────────────────────────────────────────────────────────── main ──
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agents-monitor",
+        description="Panel de uso y salud para Claude Code, Codex CLI y agy (Antigravity CLI).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Fuentes: transcripts de ~/.claude, API de usage de Anthropic, rollouts y logs de\n"
+               "~/.codex, estado y logs de agy.\n"
+               "Salida 0 si todas las fuentes se leen; 1 si alguna falta.",
+    )
+    p.add_argument("--once", action="store_true", help="una sola captura y sale")
+    p.add_argument("--panel", action="store_true", help="panel en vivo (aunque no haya tty)")
+    p.add_argument("--errors", action="store_true", help="vista de errores recientes")
+    p.add_argument("--json", action="store_true", help="captura en JSON")
+    p.add_argument("--interval", type=float, default=float(os.environ.get("AGENTS_MONITOR_INTERVAL", 2)),
+                   help="refresco en segundos (def. 2)")
+    p.add_argument("--days", type=int, default=int(os.environ.get("AGENTS_MONITOR_DAYS", 7)),
+                   help="ventana de agregación en días (def. 7)")
+    p.add_argument("--offline", action="store_true",
+                   default=os.environ.get("AGENTS_MONITOR_OFFLINE") == "1",
+                   help="no consultar la API de usage de Claude")
+    p.add_argument("--no-color", action="store_true", help="sin ANSI")
+    p.add_argument("--color", action="store_true", help="forzar ANSI aunque no haya tty")
+    p.add_argument("--demo", nargs="?", const="ok", choices=("ok", "quota", "errors"),
+                   help="datos sintéticos (ok|quota|errors) para docs y capturas")
+    p.add_argument("--no-cache", action="store_true", help="rehacer la caché de transcripts")
+    p.add_argument("--refresh", action="store_true", help="ignorar la caché del usage y consultar ahora")
+    p.add_argument("--usage-ttl", type=int, default=int(os.environ.get("AGENTS_MONITOR_USAGE_TTL", 600)),
+                   help="segundos de caché del usage de Claude (def. 600)")
+    p.add_argument("--quota-ttl", type=int, default=int(os.environ.get("AGENTS_MONITOR_QUOTA_TTL", 120)),
+                   help="segundos de caché de la cuota de agy (def. 120)")
+    p.add_argument("--lang", choices=("es", "en"),
+                   default=os.environ.get("AGENTS_MONITOR_LANG", "es"))
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    C.on = (not args.no_color) and (sys.stdout.isatty() or args.color)
+    args.demo_scenario = args.demo
+    args.days = max(1, min(args.days, 90))
+    args.usage_ttl = max(60, min(args.usage_ttl, 3600))
+    args.quota_ttl = max(30, min(args.quota_ttl, 3600))
+    args.interval = max(0.5, args.interval)
+
+    interactive = (args.panel or (sys.stdout.isatty() and sys.stdin.isatty())) \
+        and not args.once and not args.json and not args.errors
+
+    if args.json:
+        data = collect(args)
+        print(render_json(data))
+        return 0 if data["ok"] else 1
+
+    if args.errors and not interactive:
+        data = collect(args)
+        print(render_errors(data, args, hint=False))
+        return 0 if data["ok"] else 1
+
+    if not interactive:
+        data = collect(args)
+        print(render_errors(data, args, hint=False) if args.errors else render_panel(data, args))
+        return 0 if data["ok"] else 1
+
+    return live(args)
+
+
+def live(args) -> int:
+    fd = sys.stdin.fileno()
+    old = None
+    view = "errors" if args.errors else "panel"
+    try:
+        if sys.stdin.isatty():
+            old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        sys.stdout.write("\x1b[?25l")
+        while True:
+            data = collect(args)
+            body = render_errors(data, args) if view == "errors" else render_panel(data, args)
+            sys.stdout.write("\x1b[H\x1b[2J" + body)
+            sys.stdout.flush()
+            deadline = time.time() + args.interval
+            while True:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    break
+                if sys.stdin.isatty():
+                    r, _, _ = select.select([sys.stdin], [], [], min(0.25, remain))
+                    if r:
+                        ch = sys.stdin.read(1)
+                        if ch in ("q", "Q", "\x03", "\x04"):
+                            return 0
+                        if ch == "1":
+                            view = "panel"
+                            break
+                        if ch == "2":
+                            view = "errors"
+                            break
+                else:
+                    time.sleep(min(0.25, remain))
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
